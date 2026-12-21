@@ -53,6 +53,8 @@ npm run dev
 
 打开 [http://localhost:3333](http://localhost:3333)。
 
+仅在本机使用时，可在 `.env` 设置 `VIDEOSCAN_HOST=127.0.0.1`，避免局域网访问。
+
 ### 4. 检查
 
 ```bash
@@ -124,6 +126,8 @@ python3 -m pip install -r requirements.txt
 cp config.example.yml config.yml
 ```
 
+本机验证过的抖音下载器版本为 `7fb68ad`。升级前保留原目录，在独立目录验证后再修改 `DOUYIN_DOWNLOADER_DIR`。可继续使用原 Python 环境，并将新目录中的 `config/cookies.json` 链接到原登录文件。macOS 可设置 `DOUYIN_CA_FILE=/etc/ssl/cert.pem`，仅为抖音子进程指定可信证书，保持证书校验开启。
+
 安装小红书下载器：
 
 ```bash
@@ -148,7 +152,9 @@ VIDEO_INFO_PROVIDER=tikhub
 TIKHUB_TOKEN=your_token
 ```
 
-抖音和小红书可能因登录校验、风控、Cookie 失效、内容删除或格式不支持而失败。页面日志会保留下载器和转写子进程输出；链接失败时，可以先下载视频，再通过“上传本地文件”转写。
+下载器有 `config/cookies.json` 时，VideoScan 使用 `scripts/douyin-single.yml` 读取登录状态，只提交当前链接，不加载下载器 `config.yml` 中的其他链接或设置，也不写下载器历史库。没有该文件时沿用下载器原配置。
+
+抖音详情请求返回 HTTP 403 且下载器退出后没有生成媒体文件时，任务直接报告失败。可在抖音确认作品是否可访问，或通过“上传本地文件”转写已获授权的视频。
 
 ## 转写后端
 
@@ -191,6 +197,8 @@ OPENAI_TRANSCRIBE_MODEL=whisper-1
 - `collector/`：采集会话、日志和状态。
 
 下载文件、音频、字幕和临时任务文件也会写入 `data/` 或 `uploads/`。这些目录已加入 `.gitignore`，不会提交到 Git。
+
+设置中的“转写后删除视频”默认开启（`DELETE_VIDEO_AFTER_TRANSCRIBE=true`）。文稿和字幕保存后立即删除任务目录中的视频副本，无需等待摘要。保留音频、文稿和字幕，识别失败时保留视频。上传原件和历史文件不受影响。
 
 ## 浏览器扩展
 

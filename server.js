@@ -444,7 +444,7 @@ app.get('/api/jobs/:id/download/:kind', async (req, res) => {
   res.download(file);
 });
 
-app.listen(port, () => {
+app.listen(port, process.env.VIDEOSCAN_HOST || undefined, () => {
   console.log(`VideoScan running at http://localhost:${port}`);
 });
 
@@ -897,6 +897,11 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
   updateJob(job, { progress: '语音转文字' });
   addJobLog(job, `开始本地转写：${audioPath}`);
   const transcript = await transcribeAudio(job, audioPath, workDir);
+  const deletedVideoPath = await maybeDeleteVideo(mediaPath, audioPath, workDir).catch((error) => {
+    addJobLog(job, `视频删除失败，请手动清理 ${mediaPath}：${error.message}`);
+    return null;
+  });
+  if (deletedVideoPath) addJobLog(job, `已删除视频文件：${deletedVideoPath}`);
 
   let summary = '';
   if ((process.env.ENABLE_SUMMARY || 'true') === 'true' && process.env.OPENAI_API_KEY) {
@@ -904,8 +909,6 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
     summary = await summarizeTranscript(transcript.text, meta);
   }
 
-  const deletedVideoPath = await maybeDeleteVideo(mediaPath, audioPath, workDir);
-  if (deletedVideoPath) addJobLog(job, `已删除视频文件：${deletedVideoPath}`);
   updateJob(job, {
     status: 'done',
     progress: '完成',
@@ -997,7 +1000,7 @@ async function maybeDeleteVideo(mediaPath, audioPath, workDir) {
 
 async function ensureAudio(job, mediaPath, workDir) {
   const ext = path.extname(mediaPath).toLowerCase();
-  if (['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.webm'].includes(ext)) {
+  if (['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg'].includes(ext)) {
     addJobLog(job, '输入已经是音频，跳过 ffmpeg 提取');
     updateJob(job, { outputs: { ...job.outputs, audioPath: mediaPath } });
     return mediaPath;
@@ -2122,7 +2125,12 @@ async function downloadWithLocalTool(job, url, workDir) {
   } else {
     throw new Error('local-tools 目前只支持抖音和小红书链接；其他平台请上传文件或使用媒体直链。');
   }
-  const media = await findNewestMediaFile(workDir, before, startedAt) || await waitForMediaFile(workDir, before, startedAt);
+  const downloaded = await findNewestMediaFile(workDir, before, startedAt);
+  if (downloaded) return downloaded;
+  if (isDouyinUrl(url) && /aweme\/detail\/?[^\n]*HTTP 403\b/i.test(toolOutput)) {
+    throw new Error('抖音拒绝了视频详情请求（HTTP 403），未下载视频。请在抖音确认作品可访问，或上传已获授权的视频文件。');
+  }
+  const media = await waitForMediaFile(workDir, before, startedAt);
   if (!media) throw new Error(`本地下载器运行完成，但没有找到下载出的音视频文件。\n\n${summarizeToolOutput(toolOutput)}`);
   return media;
 }
@@ -2131,8 +2139,10 @@ async function downloadWithDouyinTool(job, url, workDir) {
   const toolDir = process.env.DOUYIN_DOWNLOADER_DIR;
   if (!toolDir) throw new Error('缺少 DOUYIN_DOWNLOADER_DIR。请先 clone jiji262/douyin-downloader 并安装依赖。');
   updateJob(job, { progress: '调用本地抖音下载器' });
+  const hasLoginFile = fs.existsSync(path.join(toolDir, 'config', 'cookies.json'));
   return runCommand(process.env.DOUYIN_PYTHON || 'python3', [
     path.join(toolDir, 'run.py'),
+    ...(hasLoginFile ? ['-c', path.join(rootDir, 'scripts', 'douyin-single.yml')] : []),
     '-u',
     url,
     '-p',
@@ -2144,6 +2154,7 @@ async function downloadWithDouyinTool(job, url, workDir) {
     cwd: toolDir,
     env: {
       ...(process.env.DOUYIN_PROXY ? { DOUYIN_PROXY: process.env.DOUYIN_PROXY } : {}),
+      ...(process.env.DOUYIN_CA_FILE ? { SSL_CERT_FILE: process.env.DOUYIN_CA_FILE } : {}),
       ...(process.env.DOUYIN_INSECURE_TLS === '1' ? { DOUYIN_INSECURE_TLS: '1' } : {}),
     },
   });
