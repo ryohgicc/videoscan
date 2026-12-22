@@ -828,10 +828,56 @@ textarea {
   gap: 12px;
 }
 
+.analysis-studio {
+  min-width: 0;
+}
+
+.analysis-studio[hidden] {
+  display: none;
+}
+
+.analysis-studio iframe {
+  display: block;
+  width: 100%;
+  height: min(850px, 85vh);
+  min-height: 560px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
 .analysis-task-meta {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.analysis-task-sources {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  min-width: 0;
+}
+
+.video-source-list,
+.markdown-body .video-source-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.video-source-list li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.video-source-list a {
+  white-space: nowrap;
+}
+
+.video-source-no-link {
+  color: var(--muted);
 }
 
 .meta-label {

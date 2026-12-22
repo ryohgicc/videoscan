@@ -241,7 +241,10 @@
             <section class="panel">
               <div class="panel-head">
                 <h2>链接→文稿</h2>
-                <button id="submitLinks">开始解析</button>
+                <div class="job-actions">
+                  <button id="cleanLinks" class="secondary" type="button">清洗链接</button>
+                  <button id="submitLinks">开始解析</button>
+                </div>
               </div>
               <textarea id="links" placeholder="每行一个抖音或小红书分享链接"></textarea>
             </section>
@@ -311,14 +314,13 @@
                   <h2>分析任务</h2>
                   <div id="analysisTaskStatus" class="queue-stats">等待</div>
                 </div>
-                <button id="copyAnalysis" class="secondary">复制结果</button>
               </div>
               <div class="analysis-task-meta">
                 <div>
                   <div class="meta-label">分析目的</div>
                   <div id="analysisTaskPurpose" class="meta">未命名分析</div>
                 </div>
-                <div>
+                <div class="analysis-task-sources">
                   <div class="meta-label">关联视频</div>
                   <div id="analysisTaskSources" class="meta">无来源</div>
                 </div>
@@ -328,7 +330,27 @@
                 </div>
               </div>
               <pre id="analysisTaskLogs" class="analysis-task-logs">还没有日志。</pre>
+              <div id="analysisResultHead" class="panel-head">
+                <div class="panel-title">
+                  <h2>分析结果</h2>
+                  <div id="analysisResultSource" class="queue-stats">当前分析任务</div>
+                </div>
+                <div class="analysis-item-actions">
+                  <button id="copyAnalysis" class="secondary">复制结果</button>
+                  <button id="beautifyAnalysis" type="button" class="secondary">美化与导出</button>
+                </div>
+              </div>
               <div id="analysisResult" class="result analysis-result markdown-body">还没有分析结果。</div>
+              <section id="analysisStudio" class="analysis-studio" hidden>
+                <div class="panel-head">
+                  <div class="panel-title">
+                    <h2>排版与导出</h2>
+                    <div class="queue-stats">编辑内容、切换模板并复制或导出图片</div>
+                  </div>
+                  <button id="closeAnalysisStudio" type="button" class="secondary">收起</button>
+                </div>
+                <iframe id="analysisStudioFrame" title="分析结果排版与导出" allow="clipboard-write"></iframe>
+              </section>
             </section>
             <section class="queue analysis-history-panel">
               <div class="panel-head">
@@ -406,13 +428,9 @@
                 <span>OpenAI API Key</span>
                 <input id="openaiApiKey" type="password" autocomplete="off" placeholder="********">
               </label>
-              <label class="inline-field">
-                <input id="enableSummary" type="checkbox">
-                <span>生成摘要</span>
-              </label>
               <label>
-                <span>历史分析最多条数</span>
-                <input id="historyAnalysisMaxItems" type="number" min="1" max="10" step="1" placeholder="10">
+                <span>模型上下文上限（token，留空自动获取）</span>
+                <input id="historyAnalysisContextTokens" type="number" min="1" step="1" placeholder="自动获取">
               </label>
               <label>
                 <span>单条文字最多字数</span>

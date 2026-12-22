@@ -74,7 +74,6 @@ app.post('/api/test-llm', async (_req, res) => {
         { role: 'user', content: '连接测试' },
       ],
       max_tokens: 8,
-      temperature: 0,
     });
     res.json({
       ok: true,
@@ -164,20 +163,19 @@ app.post('/api/history/analyze', async (req, res) => {
     if (!requestedIds.length) return res.status(400).json({ ok: false, error: '请至少选择一条历史记录。' });
     if (!process.env.OPENAI_API_KEY) return res.status(400).json({ ok: false, error: '缺少 OPENAI_API_KEY，请先在设置里配置 LLM。' });
 
-    const maxItems = getHistoryAnalysisMaxItems();
     const maxChars = getHistoryAnalysisMaxChars();
     const history = await readHistory();
-    const selected = requestedIds
-      .slice(0, maxItems)
+    const selected = [...new Set(requestedIds)]
       .map((id) => history.find((item) => item.jobId === id))
       .filter(Boolean);
     if (!selected.length) return res.status(404).json({ ok: false, error: '没有找到选中的历史记录。' });
+    const messages = buildHistoryAnalysisMessages(purpose, selected, maxChars);
+    await checkHistoryAnalysisInput(messages);
 
     const task = {
       analysisTaskId: crypto.randomUUID(),
       purpose,
       usedItems: selected.length,
-      maxItems,
       maxChars,
       sourceJobIds: selected.map((item) => item.jobId),
       sourceHistory: selected.map((item) => cloneHistoryRecord(item)),
@@ -190,7 +188,7 @@ app.post('/api/history/analyze', async (req, res) => {
       finishedAt: null,
     };
     await saveAnalysisTask(task);
-    void runAnalysisTask(task, selected, { purpose, maxChars, maxItems });
+    void runAnalysisTask(task, selected, { purpose, maxChars, messages });
     res.json({ ok: true, task });
   } catch (error) {
     res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -429,6 +427,31 @@ app.post('/api/jobs/files', upload.array('files', 20), (req, res) => {
   res.json({ jobs: created });
 });
 
+app.post('/api/jobs/:id/retry', (req, res) => {
+  const original = jobs.get(req.params.id);
+  if (!original) return res.status(404).json({ error: '任务不存在，可能已重启服务。' });
+  if (original.status !== 'failed') return res.status(409).json({ error: '只有失败的任务可以重试。' });
+  if (original.retryJobId) return res.status(409).json({ error: '该任务已经提交重试。' });
+
+  const isFile = original.type === 'file';
+  if ((isFile && !original.filePath) || (!isFile && !original.source)) {
+    return res.status(400).json({ error: '找不到原始文件或链接，无法重试。' });
+  }
+  const job = createJob({
+    type: isFile ? 'file' : 'link',
+    source: original.source,
+    originalName: original.originalName,
+    sourceKeywords: original.sourceKeywords || [],
+    ...(isFile ? { filePath: original.filePath } : {}),
+  });
+  original.retryJobId = job.id;
+  addJobLog(job, '手动重试失败任务');
+  enqueueJob(job, isFile
+    ? () => processFileJob(job, job.filePath, job.originalName)
+    : () => processLinkJob(job, job.source, { sourceKeywords: job.sourceKeywords }));
+  res.json({ ok: true, job: publicJob(job) });
+});
+
 app.get('/api/jobs/:id/download/:kind', async (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job) return res.status(404).send('job_not_found');
@@ -461,6 +484,7 @@ function createJob(input) {
     startedAt: null,
     finishedAt: null,
     durationMs: null,
+    mediaDurationMs: null,
     updatedAt: Date.now(),
     outputs: {},
     logs: [],
@@ -498,12 +522,6 @@ function getMaxConcurrentJobs() {
   const value = Number(process.env.MAX_CONCURRENT_JOBS || 2);
   if (!Number.isFinite(value)) return 2;
   return Math.min(8, Math.max(1, Math.floor(value)));
-}
-
-function getHistoryAnalysisMaxItems() {
-  const value = Number(process.env.HISTORY_ANALYSIS_MAX_ITEMS || 10);
-  if (!Number.isFinite(value)) return 10;
-  return Math.min(10, Math.max(1, Math.floor(value)));
 }
 
 function getHistoryAnalysisMaxChars() {
@@ -894,6 +912,12 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
   const title = meta.title || extractTitleFromMediaPath(mediaPath) || meta.originalName || job.originalName || job.source;
   addJobLog(job, `媒体文件：${mediaPath}`);
   const audioPath = await ensureAudio(job, mediaPath, workDir);
+  try {
+    const duration = Number(await runCommand('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', audioPath], { job, label: 'ffprobe' }));
+    if (Number.isFinite(duration) && duration > 0) updateJob(job, { mediaDurationMs: Math.round(duration * 1000) });
+  } catch (error) {
+    addJobLog(job, `无法读取音视频时长：${error.message}`);
+  }
   updateJob(job, { progress: '语音转文字' });
   addJobLog(job, `开始本地转写：${audioPath}`);
   const transcript = await transcribeAudio(job, audioPath, workDir);
@@ -903,12 +927,6 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
   });
   if (deletedVideoPath) addJobLog(job, `已删除视频文件：${deletedVideoPath}`);
 
-  let summary = '';
-  if ((process.env.ENABLE_SUMMARY || 'true') === 'true' && process.env.OPENAI_API_KEY) {
-    updateJob(job, { progress: '整理摘要' });
-    summary = await summarizeTranscript(transcript.text, meta);
-  }
-
   updateJob(job, {
     status: 'done',
     progress: '完成',
@@ -916,7 +934,6 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
     sourceKeywords: meta.sourceKeywords || job.sourceKeywords || [],
     metrics: meta.metrics || {},
     transcript: transcript.text,
-    summary,
     outputs: {
       ...job.outputs,
       ...transcript.outputs,
@@ -933,8 +950,8 @@ async function processMedia(job, mediaPath, workDir, meta = {}) {
     title,
     metrics: meta.metrics || {},
     transcript: transcript.text,
-    summary,
     durationMs: job.durationMs,
+    mediaDurationMs: job.mediaDurationMs,
     deletedVideoPath,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
@@ -1102,57 +1119,18 @@ async function transcribeWithFasterWhisper(job, audioPath, workDir) {
   return { text: text.trim(), outputs: { textPath, srtPath } };
 }
 
-async function summarizeTranscript(text, meta) {
-  if (!text.trim()) return '';
-  const client = createOpenAIClient();
-  const response = await client.chat.completions.create({
-    model: process.env.OPENAI_SUMMARY_MODEL || 'gpt-4o-mini',
-    messages: [
-      {
-        role: 'system',
-        content: [
-          '你是中文视频内容整理助手。',
-          '你要输出适合直接复制发布的 Markdown 成稿，层级清晰、语气克制、信息密度高。',
-          '只基于用户提供的标题、作者和转写文本，不要编造不存在的信息。',
-          '标题要短，摘要要像成稿，核心要点要短句化。',
-          '不要输出多余解释，不要写“以下是”之类的口水话。',
-        ].join('\n'),
-      },
-      {
-        role: 'user',
-        content: [
-          `标题：${meta.title || meta.originalName || ''}`,
-          `作者：${meta.author || ''}`,
-          `关键词：${(meta.sourceKeywords || []).join(' / ') || '无'}`,
-          '原文：',
-          text.slice(0, 24000),
-          '',
-          '请按以下 Markdown 结构输出：',
-          '## 标题',
-          '一句短标题。',
-          '',
-          '## 摘要',
-          '2-4 句，像可直接发布的成稿。',
-          '',
-          '## 核心要点',
-          '- 5-8 条，每条尽量短。',
-          '',
-          '## 适合转发的句子',
-          '- 3 条，可直接摘用的原句或改写句。',
-        ].join('\n'),
-      },
-    ],
-    temperature: 0.2,
-  });
-  return response.choices?.[0]?.message?.content?.trim() || '';
-}
-
 async function analyzeHistoryRecords(purpose, records, options = {}) {
   const maxChars = options.maxChars || getHistoryAnalysisMaxChars();
   const client = createOpenAIClient();
   const response = await client.chat.completions.create({
     model: process.env.OPENAI_SUMMARY_MODEL || 'gpt-4o-mini',
-    messages: [
+    messages: options.messages || buildHistoryAnalysisMessages(purpose, records, maxChars),
+  });
+  return response.choices?.[0]?.message?.content?.trim() || '';
+}
+
+function buildHistoryAnalysisMessages(purpose, records, maxChars) {
+  return [
       {
         role: 'system',
         content: [
@@ -1166,10 +1144,28 @@ async function analyzeHistoryRecords(purpose, records, options = {}) {
         role: 'user',
         content: buildHistoryAnalysisPrompt(purpose, records, maxChars),
       },
-    ],
-    temperature: 0.25,
-  });
-  return response.choices?.[0]?.message?.content?.trim() || '';
+    ];
+}
+
+async function checkHistoryAnalysisInput(messages) {
+  const model = process.env.OPENAI_SUMMARY_MODEL || 'gpt-4o-mini';
+  let contextLimit = Number(process.env.HISTORY_ANALYSIS_CONTEXT_TOKENS);
+  if (!Number.isSafeInteger(contextLimit) || contextLimit <= 0) {
+    try {
+      const metadata = await createOpenAIClient().models.retrieve(model);
+      contextLimit = Number(metadata.context_length || metadata.context_window || metadata.max_model_len);
+    } catch {
+      contextLimit = 0;
+    }
+  }
+  if (!Number.isSafeInteger(contextLimit) || contextLimit <= 0) {
+    throw new Error(`无法获取模型 ${model} 的上下文长度，请在设置中填写模型上下文上限（token）。`);
+  }
+  const inputBudget = messages.reduce((sum, message) => sum + Buffer.byteLength(message.content, 'utf8'), 0) + 256;
+  const outputReserve = 4096;
+  if (inputBudget + outputReserve > contextLimit) {
+    throw new Error(`本次输入按保守方式估算最多约 ${inputBudget} token，另预留 ${outputReserve} token 用于回答，超过模型上下文上限 ${contextLimit}。请减少选择的记录或降低单条文字上限。`);
+  }
 }
 
 function buildHistoryAnalysisPrompt(purpose, records, maxChars) {
@@ -1428,10 +1424,9 @@ function getPublicConfig() {
     openaiApiBase: process.env.OPENAI_API_BASE || '',
     localWhisperModel: process.env.FW_MODEL_SIZE || 'small',
     openaiSummaryModel: process.env.OPENAI_SUMMARY_MODEL || 'gpt-4o-mini',
-    enableSummary: (process.env.ENABLE_SUMMARY || 'true') === 'true',
     deleteVideoAfterTranscribe: (process.env.DELETE_VIDEO_AFTER_TRANSCRIBE || 'true') === 'true',
     maxConcurrentJobs: getMaxConcurrentJobs(),
-    historyAnalysisMaxItems: getHistoryAnalysisMaxItems(),
+    historyAnalysisContextTokens: process.env.HISTORY_ANALYSIS_CONTEXT_TOKENS || '',
     historyAnalysisMaxChars: getHistoryAnalysisMaxChars(),
     videoInfoProvider: process.env.VIDEO_INFO_PROVIDER || 'local-tools',
     douyinDownloaderDir: process.env.DOUYIN_DOWNLOADER_DIR || '',
@@ -1458,10 +1453,9 @@ function pickConfigUpdates(body) {
     asrBackend: 'ASR_BACKEND',
     localWhisperModel: 'FW_MODEL_SIZE',
     openaiSummaryModel: 'OPENAI_SUMMARY_MODEL',
-    enableSummary: 'ENABLE_SUMMARY',
     deleteVideoAfterTranscribe: 'DELETE_VIDEO_AFTER_TRANSCRIBE',
     maxConcurrentJobs: 'MAX_CONCURRENT_JOBS',
-    historyAnalysisMaxItems: 'HISTORY_ANALYSIS_MAX_ITEMS',
+    historyAnalysisContextTokens: 'HISTORY_ANALYSIS_CONTEXT_TOKENS',
     historyAnalysisMaxChars: 'HISTORY_ANALYSIS_MAX_CHARS',
     videoInfoProvider: 'VIDEO_INFO_PROVIDER',
     douyinDownloaderDir: 'DOUYIN_DOWNLOADER_DIR',
@@ -1479,7 +1473,7 @@ function pickConfigUpdates(body) {
   const updates = {};
   for (const [inputKey, envKey] of Object.entries(schema)) {
     if (!(inputKey in body)) continue;
-    if (inputKey === 'enableSummary' || inputKey === 'deleteVideoAfterTranscribe' || inputKey === 'volcengineEnablePunc') {
+    if (inputKey === 'deleteVideoAfterTranscribe' || inputKey === 'volcengineEnablePunc') {
       updates[envKey] = body[inputKey] ? 'true' : 'false';
     } else if (inputKey === 'douyinInsecureTls') {
       updates[envKey] = body[inputKey] ? '1' : '0';
@@ -1487,8 +1481,12 @@ function pickConfigUpdates(body) {
       updates[envKey] = String(body[inputKey] || 'faster-whisper').trim();
     } else if (inputKey === 'maxConcurrentJobs') {
       updates[envKey] = String(Math.min(8, Math.max(1, Math.floor(Number(body[inputKey]) || 2))));
-    } else if (inputKey === 'historyAnalysisMaxItems') {
-      updates[envKey] = String(Math.min(10, Math.max(1, Math.floor(Number(body[inputKey]) || 10))));
+    } else if (inputKey === 'historyAnalysisContextTokens') {
+      const value = String(body[inputKey] || '').trim();
+      if (value && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1)) {
+        throw new Error('模型上下文上限必须是正整数，或留空自动获取。');
+      }
+      updates[envKey] = value;
     } else if (inputKey === 'historyAnalysisMaxChars') {
       updates[envKey] = String(Math.min(30000, Math.max(500, Math.floor(Number(body[inputKey]) || 6000))));
     } else {
@@ -1574,7 +1572,7 @@ async function runAnalysisTask(task, selected, options) {
     addAnalysisLog(task, '正在调用 LLM 生成总结');
     await saveAnalysisTask(task);
 
-    const analysis = await analyzeHistoryRecords(options.purpose, selected, { maxChars: options.maxChars });
+    const analysis = await analyzeHistoryRecords(options.purpose, selected, { maxChars: options.maxChars, messages: options.messages });
 
     task.progress = '保存结果';
     addAnalysisLog(task, '正在保存分析结果');
@@ -1585,7 +1583,6 @@ async function runAnalysisTask(task, selected, options) {
       purpose: options.purpose,
       analysis,
       usedItems: selected.length,
-      maxItems: options.maxItems,
       maxChars: options.maxChars,
       sourceJobIds: selected.map((item) => item.jobId),
       sourceHistory: selected.map((item) => cloneHistoryRecord(item)),
@@ -1907,6 +1904,7 @@ function historyRecordFromJob(job) {
     transcript: job.transcript || '',
     summary: job.summary || '',
     durationMs: job.durationMs || 0,
+    mediaDurationMs: job.mediaDurationMs ?? null,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
   };
@@ -2089,6 +2087,7 @@ function cloneHistoryRecord(record) {
     transcript: record.transcript || '',
     summary: record.summary || '',
     durationMs: record.durationMs || 0,
+    mediaDurationMs: record.mediaDurationMs ?? null,
     deletedVideoPath: record.deletedVideoPath || null,
     createdAt: record.createdAt || null,
     finishedAt: record.finishedAt || null,

@@ -1,3 +1,5 @@
+import { composeAnalysisMarkdown, renderAnalysisSources } from './analysis-sources.js';
+
 const jobsEl = document.querySelector('#jobs');
 const historyEl = document.querySelector('#history');
 const configStatusEl = document.querySelector('#configStatus');
@@ -57,8 +59,10 @@ const collectorHistoryEl = document.querySelector('#collectorHistory');
 const collectorHistoryCountEl = document.querySelector('#collectorHistoryCount');
 const historyKeywordFilterEl = document.querySelector('#historyKeywordFilter');
 let currentConfig = {};
+const legacyRetriedJobs = new Set();
 
 document.querySelector('#submitLinks').addEventListener('click', submitLinks);
+document.querySelector('#cleanLinks').addEventListener('click', cleanLinks);
 document.querySelector('#submitFiles').addEventListener('click', submitFiles);
 document.querySelector('#refresh').addEventListener('click', loadJobs);
 document.querySelector('#exportMarkdown').addEventListener('click', exportMarkdown);
@@ -68,6 +72,10 @@ document.querySelector('#clearHistorySelection').addEventListener('click', clear
 document.querySelector('#clearHistoryFilter').addEventListener('click', clearHistoryFilter);
 document.querySelector('#analyzeHistory').addEventListener('click', analyzeSelectedHistory);
 document.querySelector('#copyAnalysis').addEventListener('click', copyAnalysis);
+document.querySelector('#beautifyAnalysis').addEventListener('click', beautifyAnalysis);
+document.querySelector('#closeAnalysisStudio').addEventListener('click', () => {
+  document.querySelector('#analysisStudio').hidden = true;
+});
 document.querySelector('#openSettings').addEventListener('click', openSettings);
 document.querySelector('#saveConfig').addEventListener('click', saveConfig);
 document.querySelector('#testSummaryLlm').addEventListener('click', testSummaryLlm);
@@ -105,6 +113,13 @@ let collectorItems = [];
 let selectedCollectorIds = new Set();
 let collectorPollTimer = null;
 let agentTask = null;
+let analysisStudioReady = false;
+let analysisStudioText = '';
+
+document.querySelector('#analysisStudioFrame').addEventListener('load', () => {
+  analysisStudioReady = true;
+  sendAnalysisToStudio();
+});
 
 await loadConfig();
 await loadJobs();
@@ -153,7 +168,7 @@ function fillConfigForm(config) {
   document.querySelector('#localWhisperModel').value = config.localWhisperModel || 'small';
   document.querySelector('#openaiSummaryModel').value = config.openaiSummaryModel || 'gpt-4o-mini';
   document.querySelector('#maxConcurrentJobs').value = config.maxConcurrentJobs || 2;
-  document.querySelector('#historyAnalysisMaxItems').value = config.historyAnalysisMaxItems || 10;
+  document.querySelector('#historyAnalysisContextTokens').value = config.historyAnalysisContextTokens || '';
   document.querySelector('#historyAnalysisMaxChars').value = config.historyAnalysisMaxChars || 6000;
   document.querySelector('#douyinDownloaderDir').value = config.douyinDownloaderDir || '';
   document.querySelector('#douyinPython').value = config.douyinPython || 'python3';
@@ -168,7 +183,6 @@ function fillConfigForm(config) {
   document.querySelector('#xhsPython').value = config.xhsPython || 'python3';
   document.querySelector('#xhsCookie').value = '';
   document.querySelector('#xhsCookie').placeholder = config.xhsCookie ? '********' : '可选';
-  document.querySelector('#enableSummary').checked = Boolean(config.enableSummary);
   document.querySelector('#deleteVideoAfterTranscribe').checked = Boolean(config.deleteVideoAfterTranscribe);
   updateAsrModeVisibility();
 }
@@ -200,9 +214,8 @@ async function saveConfig(options = {}) {
     localWhisperModel: document.querySelector('#localWhisperModel').value,
     openaiSummaryModel: document.querySelector('#openaiSummaryModel').value,
     maxConcurrentJobs: document.querySelector('#maxConcurrentJobs').value,
-    historyAnalysisMaxItems: document.querySelector('#historyAnalysisMaxItems').value,
+    historyAnalysisContextTokens: document.querySelector('#historyAnalysisContextTokens').value,
     historyAnalysisMaxChars: document.querySelector('#historyAnalysisMaxChars').value,
-    enableSummary: document.querySelector('#enableSummary').checked,
     deleteVideoAfterTranscribe: document.querySelector('#deleteVideoAfterTranscribe').checked,
     videoInfoProvider: 'local-tools',
     douyinDownloaderDir: document.querySelector('#douyinDownloaderDir').value,
@@ -288,6 +301,29 @@ async function testAsrApi() {
   configMessageEl.textContent = payload.ok
     ? `语音识别 API 连接正常：${payload.message}`
     : `语音识别 API 连接失败：${payload.error || '未知错误'}`;
+}
+
+function cleanLinks() {
+  const links = extractLinks(linksEl.value);
+  if (!links.length) {
+    showToast('没有找到链接，请检查输入内容', 'error');
+    return;
+  }
+  linksEl.value = links.join('\n');
+  showToast(`已整理 ${links.length} 个链接`);
+}
+
+function extractLinks(value) {
+  const text = String(value || '').replace(/\\([:/])/g, '$1');
+  const matches = text.match(/https?:\/\/[^\s\\'"<>，。；！？、【】《》]+/gi) || [];
+  return matches.map((link) => link.replace(/[.,;!?)\]）]+$/, '')).filter((link) => {
+    try {
+      const url = new URL(link);
+      return (url.protocol === 'http:' || url.protocol === 'https:') && Boolean(url.hostname);
+    } catch {
+      return false;
+    }
+  });
 }
 
 async function submitLinks() {
@@ -860,7 +896,7 @@ function renderJobs() {
         <div class="job-head">
           <div>
             <div class="source">${escapeHtml(job.originalName || job.source || job.id)}</div>
-            <div class="meta">${escapeHtml(job.progress || '')} · ${formatDuration(job.durationMs || 0)}${transcriptCountMeta(job.transcript)}</div>
+            <div class="meta">${escapeHtml(job.progress || '')}${job.mediaDurationMs != null ? ` · 音视频时长 ${formatDuration(Math.round(job.mediaDurationMs / 1000) * 1000)}` : ''} · 处理耗时 ${formatDuration(job.durationMs || 0)}${transcriptCountMeta(job.transcript)}</div>
           </div>
           <span class="badge ${job.status}">${labelStatus(job.status)}</span>
         </div>
@@ -874,6 +910,43 @@ function renderJobs() {
 
   for (const button of document.querySelectorAll('[data-copy]')) {
     button.addEventListener('click', () => copyJob(button.dataset.copy));
+  }
+  for (const button of document.querySelectorAll('[data-retry]')) {
+    button.addEventListener('click', () => retryJob(button.dataset.retry, button));
+  }
+}
+
+async function retryJob(id, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST' });
+    if (response.status === 404 && !(response.headers.get('content-type') || '').includes('application/json')) {
+      const job = jobs.find((item) => item.id === id);
+      if (!job || job.type === 'file' || !/^https?:\/\//i.test(job.source || '')) {
+        throw new Error('当前服务版本不支持重试本地文件，请重启服务后重新上传。');
+      }
+      const fallback = await fetch('/api/jobs/links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ links: [job.source] }),
+      });
+      const result = await fallback.json().catch(() => ({}));
+      if (!fallback.ok) throw new Error(result.error || '重试提交失败');
+      legacyRetriedJobs.add(id);
+      await loadJobs();
+      startPolling();
+      showToast('已提交重试');
+      return;
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || '重试提交失败');
+    if (!payload.ok) throw new Error('服务返回异常，请重启服务后重试。');
+    await loadJobs();
+    startPolling();
+    showToast('已提交重试');
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || '重试提交失败，请稍后再试', 'error');
   }
 }
 
@@ -945,7 +1018,8 @@ function renderHistory() {
           <th><button class="table-sort" data-history-sort="commentCount">评论</button></th>
           <th><button class="table-sort" data-history-sort="collectCount">收藏</button></th>
           <th><button class="table-sort" data-history-sort="shareCount">转发</button></th>
-          <th>时长</th>
+          <th>音视频时长</th>
+          <th>处理耗时</th>
           <th>文字稿</th>
           <th>操作</th>
         </tr>
@@ -970,6 +1044,7 @@ function renderHistory() {
             <td>${escapeHtml(String(metricValue(item.metrics, 'commentCount') ?? 0))}</td>
             <td>${escapeHtml(String(metricValue(item.metrics, 'collectCount') ?? 0))}</td>
             <td>${escapeHtml(String(metricValue(item.metrics, 'shareCount') ?? 0))}</td>
+            <td>${item.mediaDurationMs != null ? escapeHtml(formatDuration(Math.round(item.mediaDurationMs / 1000) * 1000)) : '未记录'}</td>
             <td>${escapeHtml(formatDuration(item.durationMs || 0))}</td>
             <td>
               <div class="table-subtitle">${escapeHtml(truncateText(item.transcript || '', 120) || '无文字稿')}</div>
@@ -1095,14 +1170,15 @@ async function deleteAnalysisHistory(analysisId) {
     lastAnalysisId = '';
     lastAnalysisText = '';
     analysisResultEl.textContent = '还没有分析结果。';
+    document.querySelector('#analysisResultSource').textContent = '当前分析任务';
+    document.querySelector('#analysisStudio').hidden = true;
   }
   await loadAnalysisHistory();
   updateAnalysisMessage('已删除分析记录。');
 }
 
 function selectAllHistory() {
-  const max = Number(document.querySelector('#historyAnalysisMaxItems').value || 10);
-  selectedHistoryIds = new Set(getFilteredHistoryItems().slice(0, max).map((item) => item.jobId));
+  selectedHistoryIds = new Set(getFilteredHistoryItems().map((item) => item.jobId));
   renderHistory();
 }
 
@@ -1135,8 +1211,7 @@ function updateAnalysisMessage(message = '') {
     return;
   }
   const count = selectedHistoryIds.size;
-  const max = document.querySelector('#historyAnalysisMaxItems').value || 10;
-  analysisMessageEl.textContent = count ? `已选择 ${count}/${max} 条历史记录` : `最多选择 ${max} 条历史记录`;
+  analysisMessageEl.textContent = count ? `已选择 ${count} 条历史记录` : '请选择要分析的历史记录';
 }
 
 async function analyzeSelectedHistory() {
@@ -1164,6 +1239,7 @@ async function analyzeSelectedHistory() {
     updateAnalysisMessage(`分析失败：${payload.error || '未知错误'}`);
     return;
   }
+  lastAnalysisId = '';
   await loadAnalysisTask();
   renderAnalysisTask();
   updateAnalysisMessage(`分析任务已创建，共 ${payload.task?.usedItems || jobIds.length} 条。`);
@@ -1174,6 +1250,30 @@ async function analyzeSelectedHistory() {
 async function copyAnalysis() {
   if (!lastAnalysisText) return;
   await copyTextWithToast(lastAnalysisText);
+}
+
+function beautifyAnalysis() {
+  if (!lastAnalysisText) {
+    showToast('请先生成或查看分析结果', 'error');
+    return;
+  }
+  const studio = document.querySelector('#analysisStudio');
+  const frame = document.querySelector('#analysisStudioFrame');
+  analysisStudioText = lastAnalysisText;
+  studio.hidden = false;
+  if (!frame.getAttribute('src')) {
+    frame.src = '/markdown/?embedded=1';
+  } else if (analysisStudioReady) {
+    sendAnalysisToStudio();
+  }
+  studio.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function sendAnalysisToStudio() {
+  document.querySelector('#analysisStudioFrame').contentWindow?.postMessage({
+    type: 'videoscan-analysis',
+    markdown: analysisStudioText,
+  }, window.location.origin);
 }
 
 function renderAnalysisHistory() {
@@ -1224,19 +1324,26 @@ function renderAnalysisTask() {
     analysisTaskPurposeEl.textContent = task.purpose || '未命名分析';
   }
   if (analysisTaskSourcesEl) {
-    analysisTaskSourcesEl.textContent = (task.sourceHistory || [])
-      .map((record) => record.title || record.originalName || record.jobId)
-      .join('、') || '无来源';
+    analysisTaskSourcesEl.innerHTML = renderAnalysisSources(task.sourceHistory) || '无来源';
   }
   if (analysisTaskLogsEl) {
     const logs = task.logs || [];
     analysisTaskLogsEl.textContent = logs.length ? logs.join('\n') : '还没有日志。';
   }
-  if (task.analysis) {
-    analysisResultEl.innerHTML = renderMarkdown(task.analysis);
-  } else {
-    analysisResultEl.textContent = '还没有分析结果。';
+  if (lastAnalysisId) return;
+  document.querySelector('#analysisResultSource').textContent = '当前分析任务';
+  setAnalysisResult(task.analysis, task.sourceHistory, '还没有分析结果。');
+}
+
+function setAnalysisResult(analysis, sourceHistory, emptyMessage) {
+  lastAnalysisText = composeAnalysisMarkdown(analysis, sourceHistory);
+  if (!analysis) {
+    analysisResultEl.textContent = emptyMessage;
+    return;
   }
+  const sources = renderAnalysisSources(sourceHistory);
+  analysisResultEl.innerHTML = renderMarkdown(analysis) +
+    (sources ? `<h2>关联视频</h2>${sources}` : '');
 }
 
 function labelAnalysisStatus(status) {
@@ -1329,9 +1436,11 @@ function loadAnalysisResult(analysisId) {
   const item = analysisHistoryItems.find((entry) => entry.analysisId === analysisId);
   if (!item) return;
   lastAnalysisId = item.analysisId || '';
-  lastAnalysisText = item.analysis || '';
-  analysisResultEl.innerHTML = lastAnalysisText ? renderMarkdown(lastAnalysisText) : 'AI 没有返回内容。';
+  setAnalysisResult(item.analysis, item.sourceHistory, 'AI 没有返回内容。');
+  document.querySelector('#analysisResultSource').textContent = `历史记录：${item.purpose || '未命名分析'}`;
+  document.querySelector('#analysisStudio').hidden = true;
   switchTab('analysis');
+  document.querySelector('#analysisResultHead').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function switchTab(name) {
@@ -1351,13 +1460,9 @@ function switchTab(name) {
 
 function resultHtml(job) {
   if (job.transcript) {
-    const summary = job.summary
-      ? `<details class="summary-block"><summary>AI 摘要</summary><div class="result summary-result">${escapeHtml(job.summary)}</div></details>`
-      : '';
     return `
       <div class="result-label">音频原文${transcriptCountMeta(job.transcript, true)}</div>
       <div class="result transcript-result">${escapeHtml(job.transcript)}</div>
-      ${summary}
     `;
   }
   return '<div class="meta">处理中...</div>';
@@ -1402,10 +1507,13 @@ function countTranscriptChars(text) {
 }
 
 function actionsHtml(job) {
+  if (job.status === 'failed') {
+    const retried = job.retryJobId || legacyRetriedJobs.has(job.id);
+    return `<div class="job-actions"><button class="secondary" data-retry="${escapeAttribute(job.id)}" ${retried ? 'disabled' : ''}>${retried ? '已提交重试' : '重试'}</button></div>`;
+  }
   if (job.status !== 'done') return '';
   const links = [
     `<button class="secondary" data-copy="${job.id}" data-copy-kind="transcript">复制原文</button>`,
-    job.summary ? `<button class="secondary" data-copy="${job.id}" data-copy-kind="summary">复制摘要</button>` : '',
     `<a href="/api/jobs/${job.id}/download/text"><button class="secondary">TXT</button></a>`,
     `<a href="/api/jobs/${job.id}/download/srt"><button class="secondary">SRT</button></a>`,
   ].filter(Boolean);
@@ -1415,9 +1523,7 @@ function actionsHtml(job) {
 async function copyJob(id) {
   const job = jobs.find((item) => item.id === id);
   if (!job) return;
-  const button = document.querySelector(`[data-copy="${id}"]:focus`);
-  const kind = button?.dataset.copyKind || 'transcript';
-  await copyTextWithToast(kind === 'summary' ? (job.summary || '') : (job.transcript || ''));
+  await copyTextWithToast(job.transcript || '');
 }
 
 function exportMarkdown() {
@@ -1429,10 +1535,6 @@ function exportMarkdown() {
     '### 音频原文',
     '',
     job.transcript || '',
-    '',
-    job.summary ? '### AI 摘要' : '',
-    job.summary ? '' : '',
-    job.summary || '',
     '',
   ].filter((line, index, lines) => line || lines[index - 1] !== '').join('\n')).join('\n');
   const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
